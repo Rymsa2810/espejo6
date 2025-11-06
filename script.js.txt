@@ -1,0 +1,392 @@
+/* script.js
+   Versión: Filtro 3D inmersivo con Three.js + MediaPipe FaceMesh
+   Instrucciones: abre desde http://localhost (Live Server / npx serve).
+*/
+
+(async function init() {
+  // DOM
+  const startBtn = document.getElementById('startBtn');
+  const video = document.getElementById('video');
+  const threeRoot = document.getElementById('three-root');
+
+  // ------- Three.js setup -------
+  const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+  renderer.setPixelRatio(window.devicePixelRatio || 1);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.domElement.style.width = '100%';
+  renderer.domElement.style.height = '100%';
+  threeRoot.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  // camera placed similar to screen; we'll convert screen pos to world via unproject
+  const camera3 = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 5000);
+  camera3.position.set(0, 0, 1000);
+
+  window.addEventListener('resize', () => {
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    camera3.aspect = window.innerWidth / window.innerHeight;
+    camera3.updateProjectionMatrix();
+  });
+
+  // ------- Helpers to create sprites (heart, balloon, text) -------
+  function makeHeartTexture(size = 128, color = '#ff2d95') {
+    const c = document.createElement('canvas'); c.width = c.height = size;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    const x = size / 2, y = size / 2, s = size / 3;
+    ctx.moveTo(x, y + s / 6);
+    ctx.bezierCurveTo(x + s, y - s / 2, x + s * 1.6, y + s, x, y + s * 1.4);
+    ctx.bezierCurveTo(x - s * 1.6, y + s, x - s, y - s / 2, x, y + s / 6);
+    ctx.closePath();
+    ctx.fill();
+    return new THREE.CanvasTexture(c);
+  }
+
+  function makeBalloonTexture(size = 128, color = '#ffd166') {
+    const c = document.createElement('canvas'); c.width = c.height = size;
+    const ctx = c.getContext('2d');
+    // gradient
+    const grad = ctx.createRadialGradient(size*0.35, size*0.35, size*0.05, size/2, size/2, size/2);
+    grad.addColorStop(0, '#fff'); grad.addColorStop(1, color);
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.ellipse(size/2, size/2.1, size*0.34, size*0.42, 0, 0, Math.PI*2);
+    ctx.fill();
+    // little highlight
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.beginPath();
+    ctx.ellipse(size*0.4, size*0.35, size*0.07, size*0.11, 0, 0, Math.PI*2);
+    ctx.fill();
+    return new THREE.CanvasTexture(c);
+  }
+
+  function makeTextTexture(text, opts = {}) {
+    const size = opts.size || 512;
+    const fontSize = opts.fontSize || 56;
+    const color = opts.color || '#fff';
+    const bg = opts.bg || null;
+    const c = document.createElement('canvas'); c.width = c.height = size;
+    const ctx = c.getContext('2d');
+
+    if (bg) {
+      ctx.fillStyle = bg;
+      roundRect(ctx, 8, 8, size-16, size-16, 28);
+      ctx.fill();
+    }
+
+    // Glow: draw blurred shadow by drawing text multiple times with low alpha
+    ctx.font = `${fontSize}px Poppins, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    // gradient fill
+    const g = ctx.createLinearGradient(0, 0, size, size);
+    g.addColorStop(0, '#ff2d95');
+    g.addColorStop(1, '#00f0ff');
+    ctx.fillStyle = g;
+
+    // shadow/glow
+    ctx.shadowColor = 'rgba(0,240,255,0.25)';
+    ctx.shadowBlur = 18;
+
+    // draw text centered
+    wrapText(ctx, text, size / 2, size / 2, size * 0.8, fontSize);
+
+    return new THREE.CanvasTexture(c);
+  }
+
+  function wrapText(ctx, text, x, y, maxWidth, lineHeight) {
+    const words = text.split(' ');
+    let line = '';
+    const lines = [];
+    for (let n = 0; n < words.length; n++) {
+      const testLine = line + words[n] + ' ';
+      const metrics = ctx.measureText(testLine);
+      const testWidth = metrics.width;
+      if (testWidth > maxWidth && n > 0) {
+        lines.push(line.trim());
+        line = words[n] + ' ';
+      } else {
+        line = testLine;
+      }
+    }
+    lines.push(line.trim());
+    const totalHeight = lines.length * lineHeight;
+    let startY = y - totalHeight / 2 + lineHeight / 2;
+    for (let i = 0; i < lines.length; i++) {
+      ctx.fillText(lines[i], x, startY + i * lineHeight);
+    }
+  }
+
+  function roundRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x+r, y);
+    ctx.arcTo(x+w, y,   x+w, y+h, r);
+    ctx.arcTo(x+w, y+h, x,   y+h, r);
+    ctx.arcTo(x,   y+h, x,   y,   r);
+    ctx.arcTo(x,   y,   x+w, y,   r);
+    ctx.closePath();
+  }
+
+  // ------- Particle / message containers -------
+  const particles = []; // hearts/balloons
+  const textNodes = []; // rotating text sprites
+
+  // create a pool of textures
+  const heartTex = makeHeartTexture(128, '#ff2d95');
+  const balloonTex = makeBalloonTexture(128, '#ffd166');
+
+  // function to create a sprite at world position
+  function makeSprite(texture, scale = 80) {
+    const mat = new THREE.SpriteMaterial({ map: texture, transparent: true, depthTest: false });
+    const spr = new THREE.Sprite(mat);
+    spr.scale.set(scale, scale, 1);
+    return spr;
+  }
+
+  // emitter: create hearts/balloons around a world point (face center)
+  function emitAround(worldPos, count = 8) {
+    for (let i = 0; i < count; i++) {
+      const type = Math.random() > 0.6 ? 'balloon' : 'heart';
+      const tex = (type === 'heart') ? heartTex : balloonTex;
+      const sprite = makeSprite(tex, 60 + Math.random() * 30);
+      // polar offset around face center
+      const angle = Math.random() * Math.PI * 2;
+      const radius = (faceScalePx || 140) * (0.65 + Math.random() * 0.6);
+      // small z spread
+      const z = (Math.random() - 0.5) * 220;
+      sprite.position.set(worldPos.x + Math.cos(angle) * radius, worldPos.y + Math.sin(angle) * radius, worldPos.z + z);
+      // motion
+      sprite.userData = {
+        vel: new THREE.Vector3((Math.random() - 0.5) * 0.7, 0.6 + Math.random() * 1.4, (Math.random() - 0.5) * 0.7),
+        life: 5 + Math.random() * 2,
+        age: 0,
+        rot: (Math.random() - 0.5) * 0.8
+      };
+      scene.add(sprite);
+      particles.push(sprite);
+    }
+  }
+
+  // create ring of text sprites around the face (they orbit slowly)
+  function createTextRing(worldPos, phrases = ["¡Eres imparable!", "Sigue brillando", "Tu energía inspira"]) {
+    // remove old
+    for (const s of textNodes) scene.remove(s);
+    textNodes.length = 0;
+
+    const n = phrases.length;
+    const radius = (faceScalePx || 140) * 1.15;
+    for (let i = 0; i < n; i++) {
+      const txt = phrases[i];
+      const tex = makeTextTexture(txt, { size: 512, fontSize: 48 });
+      const spr = makeSprite(tex, 160);
+      // initial angular position
+      const a = (i / n) * Math.PI * 2;
+      spr.userData = { angle: a, radius, orbitSpeed: 0.18 + Math.random()*0.08, basePos: worldPos.clone() };
+      // initial position
+      spr.position.set(worldPos.x + Math.cos(a) * radius, worldPos.y + Math.sin(a) * radius, worldPos.z + 30);
+      scene.add(spr);
+      textNodes.push(spr);
+    }
+  }
+
+  // update particle physics
+  function updateParticles(dt) {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.userData.age += dt;
+      // gravity-ish & drag
+      p.userData.vel.y += -0.02 * 60 * dt; // subtle upward or downward? negative = go down; let's push slightly upward
+      p.position.addScaledVector(p.userData.vel, dt * 60);
+      // slowly face camera due to sprite nature; fade by age
+      const t = p.userData.age / p.userData.life;
+      p.material.opacity = 1 - t;
+      p.material.rotation += p.userData.rot * dt;
+      if (p.userData.age > p.userData.life) {
+        scene.remove(p);
+        particles.splice(i, 1);
+      }
+    }
+  }
+
+  // update text nodes orbiting
+  function updateTextNodes(dt, faceCenterWorld) {
+    for (const s of textNodes) {
+      // update base pos to follow face center (smooth)
+      s.userData.basePos.lerp(faceCenterWorld, 0.12); // smoothing lag
+      s.userData.angle += s.userData.orbitSpeed * dt;
+      const r = s.userData.radius;
+      // wobble on z for depth
+      const zOff = Math.sin(perfTime * 0.8 + s.userData.angle * 3) * 20;
+      s.position.set(s.userData.basePos.x + Math.cos(s.userData.angle) * r, s.userData.basePos.y + Math.sin(s.userData.angle) * r, s.userData.basePos.z + zOff);
+      // scale slightly with face scale
+      const sScale = THREE.MathUtils.lerp(s.scale.x, (r / 1.2) * 0.9, 0.08);
+      s.scale.set(sScale, sScale, 1);
+      // small facing effect (sprites auto-face camera)
+    }
+  }
+
+  // map normalized landmark to world coordinates in Three.js
+  // We'll convert landmark (x,y) in normalized video space to screen px,
+  // then to NDC and unproject to world at z=0 plane, then optionally move closer/farther.
+  function screenToWorld(px, py, z = 0) {
+    // px,py are pixels with origin top-left of viewport (video cover area)
+    // Convert to NDC (-1..1)
+    const ndcX = (px / window.innerWidth) * 2 - 1;
+    const ndcY = -(py / window.innerHeight) * 2 + 1;
+    const vec = new THREE.Vector3(ndcX, ndcY, 0.5);
+    vec.unproject(camera3);
+    // vec is a point on a plane in world coords; to get z control we can adjust by moving along camera direction
+    const dir = vec.clone().sub(camera3.position).normalize();
+    const distance = (1000 - z); // put near front of camera
+    return camera3.position.clone().add(dir.multiplyScalar(distance));
+  }
+
+  // smoothing helpers
+  const faceCenterWorld = new THREE.Vector3(0, 0, 0);
+  let faceScalePx = 160;
+  let smoothFaceCenter = new THREE.Vector3(0,0,0);
+  let smoothScale = faceScalePx;
+
+  // performance time
+  let perfTime = 0;
+
+  // ------- MediaPipe FaceMesh setup -------
+  const faceMesh = new FaceMesh({
+    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
+  });
+  faceMesh.setOptions({
+    maxNumFaces: 1,
+    refineLandmarks: true,
+    minDetectionConfidence: 0.6,
+    minTrackingConfidence: 0.5
+  });
+
+  let facePresent = false;
+  let lastFaceTs = 0;
+
+  faceMesh.onResults((results) => {
+    const now = performance.now();
+    if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+      const lm = results.multiFaceLandmarks[0];
+
+      // compute approx bounding box from landmarks subset (eyes + chin + forehead)
+      let minX = 1, minY = 1, maxX = 0, maxY = 0;
+      for (const idx of [10, 152, 234, 454, 33, 263, 1]) { // representative indices
+        const p = lm[idx];
+        if (!p) continue;
+        minX = Math.min(minX, p.x);
+        minY = Math.min(minY, p.y);
+        maxX = Math.max(maxX, p.x);
+        maxY = Math.max(maxY, p.y);
+      }
+
+      // convert normalized video coords to pixel coords on screen
+      const bounding = video.getBoundingClientRect();
+      const cxNorm = (minX + maxX) / 2;
+      const cyNorm = (minY + maxY) / 2;
+      const cxPx = bounding.left + cxNorm * bounding.width;
+      const cyPx = bounding.top + cyNorm * bounding.height;
+      const wPx = (maxX - minX) * bounding.width;
+      const hPx = (maxY - minY) * bounding.height;
+
+      // approximate scale = max(w,h)
+      const scalePx = Math.max(wPx, hPx) * 0.9;
+      faceScalePx = scalePx || faceScalePx;
+
+      // map to world
+      const worldPos = screenToWorld(cxPx, cyPx, /*z*/ 500);
+      faceCenterWorld.copy(worldPos);
+
+      // smoothing
+      smoothFaceCenter.lerp(faceCenterWorld, 0.18);
+      smoothScale = THREE.MathUtils.lerp(smoothScale, faceScalePx, 0.18);
+
+      // show face present and emit occasional bursts
+      if (!facePresent) {
+        facePresent = true;
+        lastFaceTs = now;
+        // create initial text ring near face
+        createTextRing(smoothFaceCenter.clone(), ["¡Eres imparable!", "Brilla hoy", "Sigue avanzando"]);
+        emitAround(smoothFaceCenter.clone(), 18);
+      } else {
+        lastFaceTs = now;
+        // sometimes emit small bursts while face present
+        if (Math.random() < 0.12) emitAround(smoothFaceCenter.clone(), 4);
+      }
+    } else {
+      // no landmarks
+      if (facePresent && (now - lastFaceTs) > 900) {
+        facePresent = false;
+        // cleanup text nodes after fade
+        setTimeout(() => { for (const s of textNodes) scene.remove(s); textNodes.length = 0; }, 800);
+      }
+    }
+  });
+
+  // ------- Camera (MediaPipe helper) -------
+  // We'll start camera after user clicks Start (to ensure Chrome allows camera on user gesture)
+  async function startUserCamera() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1920 }, height: { ideal: 1080 }, facingMode: 'user' },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      // start faceMesh camera
+      const mpCamera = new Camera(video, {
+        onFrame: async () => { await faceMesh.send({ image: video }); },
+        width: 1280,
+        height: 720
+      });
+      mpCamera.start();
+
+      // hide start button
+      startBtn.style.display = 'none';
+    } catch (e) {
+      console.error('No se pudo iniciar cámara', e);
+      alert('No se pudo iniciar la cámara. Prueba con Live Server y permite el permiso.');
+    }
+  }
+
+  // ------- main render loop -------
+  let lastTs = performance.now();
+  function tick(ts) {
+    requestAnimationFrame(tick);
+    const dt = Math.min(0.05, (ts - lastTs) / 1000);
+    lastTs = ts;
+    perfTime += dt;
+
+    // update particles physics
+    updateParticles(dt);
+
+    // update text nodes orbiting around smoothed face center
+    updateTextNodes(dt, smoothFaceCenter);
+
+    // update renderer
+    renderer.render(scene, camera3);
+  }
+  requestAnimationFrame(tick);
+
+  // cleanup overflow particles occasionally to avoid memory growth
+  setInterval(() => {
+    if (particles.length > 120) {
+      // remove oldest
+      const removeCount = particles.length - 120;
+      for (let i = 0; i < removeCount; i++) {
+        const p = particles.shift();
+        scene.remove(p);
+      }
+    }
+  }, 2000);
+
+  // connect start button
+  startBtn.addEventListener('click', async () => {
+    await startUserCamera();
+  });
+
+  // Expose small debug in console
+  console.log('Filtro 3D cargado. Haz click en "Iniciar cámara" y coloca tu rostro frente a la cámara.');
+})();

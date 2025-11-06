@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Filtro 3D Inmersivo — Corazones & Mensajes</title>
+  <link rel="stylesheet" href="style.css" />
+  <!-- MediaPipe FaceMesh -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+  <!-- Three.js UMD -->
+  <script src="https://unpkg.com/three@0.152.2/build/three.min.js"></script>
+</head>
+<body>
+  <div id="root">
+    <!-- video visible detrás -->
+    <video id="video" autoplay playsinline muted></video>
+
+    <!-- Three.js canvas will be inserted inside #three-root -->
+    <div id="three-root"></div>
+
+    <!-- small UI -->
+    <div id="ui">
+      <button id="startBtn">Iniciar cámara</button>
+      <div id="hint">Permite la cámara y coloca tu rostro frente a la cámara</div>
+    </div>
+  </div>
+
+  <script src="script.js"></script>
+</body>
+</html>
